@@ -2,11 +2,14 @@
 #import <Security/Security.h>
 #import <bsm/libbsm.h>
 #import <signal.h>
+#import "../Shared/PreviewSettings.h"
 
 @protocol DTAParquetRenderProtocol
 - (void)renderFileAtPath:(NSString *)path
                withReply:(void (^)(NSString * _Nullable text,
-                                   NSString * _Nullable errorMessage))reply;
+                                   NSString * _Nullable errorMessage,
+                                   double windowWidth,
+                                   double windowHeight))reply;
 @end
 
 static const NSUInteger MaxPreviewOutputBytes = 64 * 1024 * 1024; // 64 MB cap
@@ -103,22 +106,25 @@ static NSString * const HostAppBundleId = @"io.github.dtaparquetquicklook";
     return nil;
 }
 
-// Whether to show metadata (variable labels, value labels, data label,
-// timestamp). Read from config.json; defaults to YES when absent or invalid.
-- (BOOL)showMetadata {
-    id value = [self configDictionary][@"show_metadata"];
-    if (value == nil) return YES;
-    if ([value isKindOfClass:[NSNumber class]]) return [(NSNumber *)value boolValue];
-    if ([value isKindOfClass:[NSString class]]) {
-        NSString *normalized = [[(NSString *)value lowercaseString]
-            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        return ![@[@"", @"0", @"false", @"no", @"off"] containsObject:normalized];
-    }
-    return YES;
+// config.json as JSON for data_preview.py, which validates every value itself.
+- (NSString *)settingsJSON:(NSDictionary *)config {
+    NSMutableDictionary *settings = [config mutableCopy];
+    [settings removeObjectForKey:@"python_path"];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:settings options:0 error:nil];
+    return data != nil
+        ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
+        : @"{}";
 }
 
 - (void)renderFileAtPath:(NSString *)path
-               withReply:(void (^)(NSString *, NSString *))reply {
+               withReply:(void (^)(NSString *, NSString *, double, double))sendReply {
+    NSDictionary *config = [self configDictionary];
+    double windowWidth = PreviewNumberValue(config, @"window_width");
+    double windowHeight = PreviewNumberValue(config, @"window_height");
+    void (^reply)(NSString *, NSString *) = ^(NSString *text, NSString *errorMessage) {
+        sendReply(text, errorMessage, windowWidth, windowHeight);
+    };
+
     NSURL *scriptURL = [[NSBundle mainBundle] URLForResource:@"data_preview"
                                                withExtension:@"py"];
     if (scriptURL == nil) {
@@ -144,7 +150,7 @@ static NSString * const HostAppBundleId = @"io.github.dtaparquetquicklook";
     environment[@"HOME"] = NSHomeDirectory();
     environment[@"LANG"] = @"en_US.UTF-8";
     environment[@"LC_ALL"] = @"en_US.UTF-8";
-    environment[@"DTA_PARQUET_SHOW_METADATA"] = [self showMetadata] ? @"1" : @"0";
+    environment[@"DTA_PARQUET_SETTINGS"] = [self settingsJSON:config];
     task.environment = environment;
 
     NSError *launchError = nil;
@@ -153,12 +159,15 @@ static NSString * const HostAppBundleId = @"io.github.dtaparquetquicklook";
         return;
     }
 
+    double timeout = PreviewNumberValue(config, @"timeout_seconds");
+    __block BOOL timedOut = NO;
     __weak NSTask *weakTask = task;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSTask *runningTask = weakTask;
         if (runningTask != nil && runningTask.running) {
             pid_t pid = runningTask.processIdentifier;
+            timedOut = YES;
             [runningTask terminate];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC),
                            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -187,6 +196,13 @@ static NSString * const HostAppBundleId = @"io.github.dtaparquetquicklook";
     }
 
     [task waitUntilExit];
+    if (timedOut) {
+        reply(nil, [NSString stringWithFormat:
+            @"Rendering took longer than %.0f seconds and was stopped.\n\n"
+             "Open DTA Parquet Quick Look to raise the time limit or to show fewer rows.",
+            timeout]);
+        return;
+    }
     if (!truncated && task.terminationStatus != 0) {
         reply(nil, [NSString stringWithFormat:@"The preview helper exited with status %d.",
                     task.terminationStatus]);

@@ -13,29 +13,82 @@ import unicodedata
 from collections import Counter
 from datetime import date, datetime
 from html import escape as escape_html
-from numbers import Number
+from numbers import Integral, Number, Real
 from pathlib import Path
 from typing import Any, Callable
 
 
-INITIAL_ROWS = 50
-EXTENDED_ROWS = 500
-MAX_FULL_ROWS = 2_000
-MAX_FULL_CELLS = 100_000
 MAX_CELL_WIDTH = 28
-MAX_HTML_CELL_WIDTH = 120
+MIN_KEPT_CELL_WIDTH = 120
+MAX_TOOLTIP_WIDTH = 1_000
+DEFAULT_SIGNIFICANT_DIGITS = 10
 OUTPUT_HTML = False
 
-# Metadata (variable labels, value labels, data label, timestamp) is shown by
-# default and can be turned off via the DTA_PARQUET_SHOW_METADATA environment
-# variable, which the render service derives from config.json's "show_metadata".
-SHOW_METADATA = os.environ.get("DTA_PARQUET_SHOW_METADATA", "1").strip().lower() not in (
-    "",
-    "0",
-    "false",
-    "no",
-    "off",
-)
+# Numeric settings: name -> (default, minimum, maximum). Keep in sync with
+# Shared/PreviewSettings.h, which the settings window uses.
+NUMBER_SETTINGS: dict[str, tuple[float, float, float]] = {
+    "initial_rows": (50, 10, 1_000),
+    "extended_rows": (500, 50, 10_000),
+    "max_full_rows": (2_000, 0, 50_000),
+    "max_full_cells": (100_000, 1_000, 500_000),
+    "significant_digits": (DEFAULT_SIGNIFICANT_DIGITS, 3, 17),
+    "max_text_width": (32, 8, 400),
+    "stats_top_n": (5, 1, 50),
+    "font_size": (11.5, 8, 24),
+}
+
+
+def load_settings(raw: str | None) -> dict[str, Any]:
+    """Parse the settings JSON passed by the render service.
+
+    config.json can be edited by hand, so anything malformed falls back to the
+    default and out-of-range numbers are clamped.
+    """
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except ValueError:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    settings: dict[str, Any] = {}
+    for name, (default, minimum, maximum) in NUMBER_SETTINGS.items():
+        value = parsed.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+            value = default
+        value = min(max(value, minimum), maximum)
+        settings[name] = int(value) if isinstance(default, int) else float(value)
+    settings["extended_rows"] = max(settings["extended_rows"], settings["initial_rows"])
+
+    for name, default in (("show_metadata", True), ("show_stats", True), ("highlight_missing", False)):
+        value = parsed.get(name, default)
+        if isinstance(value, str):
+            value = value.strip().lower() not in ("", "0", "false", "no", "off")
+        settings[name] = bool(value) if isinstance(value, (bool, int, float)) else default
+
+    for name, choices in (
+        ("value_label_mode", ("code", "label", "both")),
+        ("theme", ("auto", "light", "dark")),
+    ):
+        value = parsed.get(name)
+        settings[name] = value if value in choices else choices[0]
+    return settings
+
+
+SETTINGS = load_settings(os.environ.get("DTA_PARQUET_SETTINGS"))
+INITIAL_ROWS: int = SETTINGS["initial_rows"]
+EXTENDED_ROWS: int = SETTINGS["extended_rows"]
+MAX_FULL_ROWS: int = SETTINGS["max_full_rows"]
+MAX_FULL_CELLS: int = SETTINGS["max_full_cells"]
+SIGNIFICANT_DIGITS: int = SETTINGS["significant_digits"]
+MAX_TEXT_WIDTH: int = SETTINGS["max_text_width"]
+STATS_TOP_N: int = SETTINGS["stats_top_n"]
+FONT_SIZE: float = SETTINGS["font_size"]
+SHOW_METADATA: bool = SETTINGS["show_metadata"]
+SHOW_STATS: bool = SETTINGS["show_stats"]
+HIGHLIGHT_MISSING: bool = SETTINGS["highlight_missing"]
+VALUE_LABEL_MODE: str = SETTINGS["value_label_mode"]
+THEME: str = SETTINGS["theme"]
 
 
 def can_offer_all_rows(total_rows: int, variable_count: int) -> bool:
@@ -44,6 +97,16 @@ def can_offer_all_rows(total_rows: int, variable_count: int) -> bool:
         total_rows <= MAX_FULL_ROWS
         and total_rows * max(1, variable_count) <= MAX_FULL_CELLS
     )
+
+
+def partial_row_limit(variable_count: int) -> int:
+    """Rows to read when the full data is not offered.
+
+    Raising extended_rows above its default must not make very wide files
+    unrenderable, so rows beyond the default also respect the cell limit.
+    """
+    default_rows = int(NUMBER_SETTINGS["extended_rows"][0])
+    return min(EXTENDED_ROWS, max(default_rows, MAX_FULL_CELLS // max(1, variable_count)))
 
 
 def display_width(text: str) -> int:
@@ -78,7 +141,25 @@ def pad(text: str, width: int, right: bool = False) -> str:
     return spaces + text if right else text + spaces
 
 
-def format_value(value: Any) -> str:
+def format_float(value: float, digits: int) -> str:
+    """Format a finite float with the given number of significant digits.
+
+    Fewer digits only shorten the fractional part: identifiers and years that
+    are stored as floats must never be rounded or turned into 6.01e+05.
+    """
+    if digits >= DEFAULT_SIGNIFICANT_DIGITS:
+        return f"{value:.{digits}g}"
+    magnitude = abs(value)
+    if value == int(value) or magnitude >= 1e10:
+        return f"{value:.{DEFAULT_SIGNIFICANT_DIGITS}g}"
+    if magnitude < 1:
+        return f"{value:.{digits}g}"
+    text = f"{value:.{max(0, digits - len(str(int(magnitude))))}f}"
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def format_value(value: Any, digits: int | None = None) -> str:
+    digits = SIGNIFICANT_DIGITS if digits is None else digits
     if value is None:
         return "<null>"
     if isinstance(value, bytes):
@@ -88,7 +169,7 @@ def format_value(value: Any) -> str:
             return "<missing>"
         if math.isinf(value):
             return "+inf" if value > 0 else "-inf"
-        return f"{value:.10g}"
+        return format_float(value, digits)
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     try:
@@ -97,6 +178,15 @@ def format_value(value: Any) -> str:
         missing = False
     if missing:
         return "<missing>"
+    if (
+        digits < DEFAULT_SIGNIFICANT_DIGITS
+        and isinstance(value, Real)
+        and not isinstance(value, Integral)
+        and math.isfinite(value)
+    ):
+        # numpy float32 (Stata "float") is not a Python float. Go through str()
+        # to start from its shortest representation, 0.1 and not 0.10000000149.
+        return format_float(float(str(value)), digits)
     text = re.sub(r"\s+", " ", str(value)).strip()
     return text if text else "<empty>"
 
@@ -133,6 +223,13 @@ def value_label_for(mapping: dict[Any, str] | None, value: Any) -> str | None:
         if _normalize_code(code) == target:
             return label
     return None
+
+
+def with_value_label(text: str, label: str | None) -> str:
+    """Combine a formatted value with its value label, per VALUE_LABEL_MODE."""
+    if not label or VALUE_LABEL_MODE == "code":
+        return text
+    return label if VALUE_LABEL_MODE == "label" else f"{text} · {label}"
 
 
 def read_dta_header(path: Path) -> tuple[int, int]:
@@ -191,12 +288,16 @@ def compute_column_stats(
     preview_rows: int,
     value_at: Callable[[int, int], Any],
     variable_labels: dict[str, str],
+    value_labels: dict[str, dict[Any, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Per-column summary stats over the loaded preview rows.
 
-    Bounded by the preview rows already in memory (<= EXTENDED_ROWS), so this
-    never scans the full file. Returns a JSON-serializable list of dicts.
+    Bounded by the preview rows already in memory, so this never scans the full
+    file. Returns a JSON-serializable list of dicts.
     """
+    # Shortened numbers would merge distinct values, so values are always told
+    # apart at the default precision or better.
+    key_digits = max(SIGNIFICANT_DIGITS, DEFAULT_SIGNIFICANT_DIGITS)
     stats: list[dict[str, Any]] = []
     for column_index, name in enumerate(columns):
         values = [value_at(row, column_index) for row in range(preview_rows)]
@@ -204,7 +305,7 @@ def compute_column_stats(
         missing = sum(1 for value in values if _is_missing_value(value))
         missing_rate = f"{missing / preview_rows * 100:.1f}%" if preview_rows else "0.0%"
 
-        formatted = [format_value(value) for value in values]
+        formatted = [format_value(value, key_digits) for value in values]
         non_missing = [
             text for value, text in zip(values, formatted)
             if not _is_missing_value(value)
@@ -221,14 +322,23 @@ def compute_column_stats(
             try:
                 min_val: Any = min(numbers)
                 max_val: Any = max(numbers)
-                mean_val: Any = sum(numbers) / len(numbers)
-            except TypeError:
+                # Convert first: summing numpy int8/int16 (Stata byte/int)
+                # scalars overflows and silently gives a wrong mean.
+                mean_val: Any = math.fsum(map(float, numbers)) / len(numbers)
+            except (TypeError, OverflowError, ValueError):
                 min_val = max_val = mean_val = None
         else:
             min_val = max_val = mean_val = None
 
-        counter = Counter(formatted)
-        freq = [{"value": text, "count": count} for text, count in counter.most_common(5)]
+        mapping = (value_labels or {}).get(name)
+        examples = dict(zip(formatted, values)) if mapping else {}
+        freq = [
+            {
+                "value": with_value_label(text, value_label_for(mapping, examples.get(text))),
+                "count": count,
+            }
+            for text, count in Counter(formatted).most_common(STATS_TOP_N)
+        ]
 
         stats.append({
             "name": name,
@@ -385,12 +495,30 @@ def render_html_table(
     column_stats = compute_column_stats(
         columns, types, preview_rows, value_at,
         variable_labels if SHOW_METADATA else {},
-    )
+        value_labels if SHOW_METADATA else {},
+    ) if SHOW_STATS else []
     stats_json = json.dumps(column_stats, ensure_ascii=False).replace("<", "\\u003c")
     meta_json = json.dumps(
         {"rows": preview_rows, "all_rows": bool(all_rows_available), "total_rows": total_rows},
         ensure_ascii=False,
     ).replace("<", "\\u003c")
+
+    color_scheme = "light dark" if THEME == "auto" else THEME
+    # Rules that depend on settings; the static style sheet follows.
+    dynamic_css = (
+        f":root {{ color-scheme: {color_scheme}; --font-size: {FONT_SIZE:g}px; "
+        f"--cell-width: {MAX_TEXT_WIDTH}ch; }}\n"
+        "#rows-first:checked ~ .main .table-wrap tbody "
+        f"tr:nth-child(n+{INITIAL_ROWS + 1}) {{ display: none; }}"
+    )
+    if HIGHLIGHT_MISSING:
+        dynamic_css += "\ntbody tr td.missing { background: rgba(255,159,10,.22) !important; }"
+    if SHOW_STATS:
+        dynamic_css += (
+            "\nthead th.col-head { cursor: pointer; }"
+            "\nthead th.col-head:hover { background: Canvas; "
+            "background: color-mix(in srgb, Canvas 90%, CanvasText 10%); }"
+        )
 
     print("""<!doctype html>
 <html>
@@ -398,7 +526,7 @@ def render_html_table(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-:root { color-scheme: light dark; --sel-hover: rgba(127,127,127,.07); --sel-hover: color-mix(in srgb, CanvasText 7%, transparent); }
+:root { --sel-hover: rgba(127,127,127,.07); --sel-hover: color-mix(in srgb, CanvasText 7%, transparent); }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; overflow: hidden; background: Canvas; color: CanvasText; }
 body { display: flex; flex-direction: column; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
@@ -413,35 +541,33 @@ body { display: flex; flex-direction: column; font-family: -apple-system, BlinkM
 .vl-map { color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); }
 .main { flex: 1; display: flex; min-height: 0; }
 .table-wrap { flex: 1; min-width: 0; overflow: auto; }
-.stat-panel { flex: none; width: 260px; overflow-y: auto; border-left: 1px solid rgba(127,127,127,.35); border-left: 1px solid color-mix(in srgb, CanvasText 15%, transparent); padding: 12px 14px; font-size: 11px; background: Canvas; }
+.stat-panel { flex: none; width: 260px; overflow-y: auto; border-left: 1px solid rgba(127,127,127,.35); border-left: 1px solid color-mix(in srgb, CanvasText 15%, transparent); padding: 12px 14px; font-size: calc(var(--font-size) * .9565); background: Canvas; }
 .stat-placeholder { color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); }
-.stat-scope { color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); font-size: 10px; margin-bottom: 6px; }
-.stat-name { font-weight: 700; font-size: 13px; word-break: break-all; }
-.stat-type { color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); font-size: 9px; margin: 2px 0 4px; }
+.stat-scope { color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); font-size: .909em; margin-bottom: 6px; }
+.stat-name { font-weight: 700; font-size: 1.182em; word-break: break-all; }
+.stat-type { color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); font-size: .818em; margin: 2px 0 4px; }
 .stat-label { font-style: italic; color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); margin-bottom: 8px; word-break: break-all; }
 .stat-grid { margin-top: 8px; }
 .stat-row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; border-bottom: 1px solid rgba(127,127,127,.15); border-bottom: 1px solid color-mix(in srgb, CanvasText 8%, transparent); }
 .stat-row .sl { color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); }
 .stat-row .sv { font-variant-numeric: tabular-nums; text-align: right; word-break: break-all; }
-.stat-freq-title { margin: 10px 0 4px; color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); font-size: 10px; }
+.stat-freq-title { margin: 10px 0 4px; color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); font-size: .909em; }
 .stat-freq-row { display: flex; justify-content: space-between; gap: 8px; padding: 1px 0; }
 .stat-freq-row .fv { word-break: break-all; }
 .stat-freq-row .fc { color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); font-variant-numeric: tabular-nums; }
-thead th.col-head { cursor: pointer; }
-thead th.col-head:hover { background: Canvas; background: color-mix(in srgb, Canvas 90%, CanvasText 10%); }
 th.col-head.selected { background: Canvas; background: color-mix(in srgb, Canvas 86%, CanvasText 14%); box-shadow: inset 0 -2px 0 CanvasText; }
 tbody td.selected { background: var(--sel-hover) !important; }
-table { border-collapse: separate; border-spacing: 0; width: max-content; font: 11.5px/1.3 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+table { border-collapse: separate; border-spacing: 0; width: max-content; font: var(--font-size)/1.3 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 th, td { padding: 4px 7px; border-right: 1px solid rgba(127,127,127,.35); border-right: 1px solid color-mix(in srgb, CanvasText 15%, transparent); border-bottom: 1px solid rgba(127,127,127,.35); border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent); white-space: nowrap; vertical-align: middle; }
 thead th { position: sticky; top: 0; z-index: 2; text-align: left; background: Canvas; background: color-mix(in srgb, Canvas 96%, CanvasText 4%); box-shadow: 0 1px 0 rgba(127,127,127,.35); box-shadow: 0 1px 0 color-mix(in srgb, CanvasText 15%, transparent); }
 .row-number { position: sticky; left: 0; z-index: 1; min-width: 38px; text-align: right; color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); background: Canvas; font-variant-numeric: tabular-nums; }
 thead .row-number { z-index: 3; }
 tbody tr:nth-child(even) td { background: rgba(127,127,127,.08); background: color-mix(in srgb, CanvasText 4%, transparent); }
 tbody tr:nth-child(even) .row-number { background: Canvas; background: color-mix(in srgb, Canvas 96%, CanvasText 4%); }
-.name { display: block; max-width: 180px; overflow: hidden; text-overflow: ellipsis; font-weight: 650; }
-.type { display: block; max-width: 180px; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); font-size: 9px; font-weight: 400; }
-.label { display: block; max-width: 180px; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); font-size: 9px; font-weight: 400; font-style: italic; }
-.cell { display: block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.name { display: block; max-width: max(15.65em, var(--cell-width)); overflow: hidden; text-overflow: ellipsis; font-weight: 650; }
+.type { display: block; max-width: 20em; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); font-size: .7826em; font-weight: 400; }
+.label { display: block; max-width: 20em; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); font-size: .7826em; font-weight: 400; font-style: italic; }
+.cell { display: block; max-width: var(--cell-width); overflow: hidden; text-overflow: ellipsis; }
 .numeric { text-align: right; font-variant-numeric: tabular-nums; }
 .missing { color: rgba(127,127,127,.7); color: color-mix(in srgb, CanvasText 58%, transparent); font-style: italic; }
 .mode-toggle { position: absolute; inline-size: 1px; block-size: 1px; opacity: 0; pointer-events: none; }
@@ -450,7 +576,7 @@ tbody tr:nth-child(even) .row-number { background: Canvas; background: color-mix
 .mode-button + .mode-button { border-left: 1px solid rgba(127,127,127,.35); border-left: 1px solid color-mix(in srgb, CanvasText 15%, transparent); }
 #rows-first:checked ~ .summary .mode-button[for="rows-first"] { color: Canvas; background: CanvasText; }
 #rows-extended:checked ~ .summary .mode-button[for="rows-extended"] { color: Canvas; background: CanvasText; }
-#rows-first:checked ~ .main .table-wrap tbody tr:nth-child(n+51) { display: none; }
+""" + dynamic_css + """
 </style>
 </head>
 <body>""")
@@ -470,7 +596,7 @@ tbody tr:nth-child(even) .row-number { background: Canvas; background: color-mix
         print(f'<span class="badge">{escape_html(time_stamp)}</span>')
     if toggle_available:
         print('<span class="mode-controls" role="group" aria-label="Rows to display">')
-        print(f'<label class="mode-button" for="rows-first">First {INITIAL_ROWS}</label>')
+        print(f'<label class="mode-button" for="rows-first">First {INITIAL_ROWS:,}</label>')
         second_label = f"All {preview_rows:,}" if all_rows_available else f"First {preview_rows:,}"
         print(f'<label class="mode-button" for="rows-extended">{second_label}</label>')
         print('</span>')
@@ -517,7 +643,7 @@ tbody tr:nth-child(even) .row-number { background: Canvas; background: color-mix
         if label:
             label_html = (
                 f'<span class="label" title="{escape_html(label)}">'
-                f'{escape_html(clip(label, MAX_HTML_CELL_WIDTH))}</span>'
+                f'{escape_html(label)}</span>'
             )
         print(
             f'<th class="col-head" data-col="{column_index}"><span class="name">'
@@ -535,21 +661,37 @@ tbody tr:nth-child(even) .row-number { background: Canvas; background: color-mix
         for column_index in range(len(columns)):
             value = value_at(row_index, column_index)
             text = format_value(value)
-            shown = clip(text, MAX_HTML_CELL_WIDTH)
-            classes = ["numeric"] if numeric[column_index] else []
+            mapping = value_labels.get(columns[column_index]) if SHOW_METADATA else None
+            label = value_label_for(mapping, value)
+            shown = with_value_label(text, label)
+            labels_in_cells = bool(mapping) and VALUE_LABEL_MODE != "code"
+            classes = ["numeric"] if numeric[column_index] and not labels_in_cells else []
             if text in {"<null>", "<missing>", "<empty>"}:
                 classes.append("missing")
             class_attr = f' class="{" ".join(classes)}"' if classes else ""
 
-            label = value_label_for(value_labels.get(columns[column_index]), value) if SHOW_METADATA else None
-            title_attr = f' title="{escape_html(label)}"' if label else ""
+            # The tooltip shows what the cell does not: the other half of a
+            # value/label pair, or the text that was cut off.
+            tooltip = ""
+            if label:
+                tooltip = text if VALUE_LABEL_MODE == "label" else label
+            if display_width(shown) > MAX_TEXT_WIDTH:
+                tooltip = clip(
+                    f"{text} · {label}" if label else text, MAX_TOOLTIP_WIDTH
+                )
+            title_attr = f' title="{escape_html(tooltip)}"' if tooltip else ""
             print(
                 f'<td{class_attr}><span class="cell"{title_attr}>'
-                + escape_html(shown)
+                # The style sheet cuts the text off visually; keep more of it
+                # in the page so that it can be selected and copied.
+                + escape_html(clip(shown, max(MIN_KEPT_CELL_WIDTH, MAX_TEXT_WIDTH)))
                 + '</span></td>'
             )
         print('</tr>')
     print('</tbody></table></div>')
+    if not SHOW_STATS:
+        print('</div></body></html>')
+        return
     print('<aside class="stat-panel" id="stat-panel"><div class="stat-placeholder">点击列名查看该列的统计</div></aside>')
     print('</div>')
     print('<script>')
@@ -673,10 +815,13 @@ def preview_dta(path: Path) -> None:
 
         if total_rows is None:
             full_preview_allowed = False
-            target_rows = EXTENDED_ROWS
+            target_rows = partial_row_limit(len(frame.columns))
         else:
             full_preview_allowed = can_offer_all_rows(total_rows, len(frame.columns))
-            target_rows = total_rows if full_preview_allowed else min(EXTENDED_ROWS, total_rows)
+            target_rows = (
+                total_rows if full_preview_allowed
+                else min(partial_row_limit(len(frame.columns)), total_rows)
+            )
 
         if len(frame) < target_rows:
             try:
@@ -718,7 +863,10 @@ def preview_parquet(path: Path) -> None:
     types = [str(field.type) for field in parquet.schema_arrow]
     total_rows = int(parquet.metadata.num_rows)
     full_preview_allowed = can_offer_all_rows(total_rows, len(columns))
-    row_limit = total_rows if full_preview_allowed else min(EXTENDED_ROWS, total_rows)
+    row_limit = (
+        total_rows if full_preview_allowed
+        else min(partial_row_limit(len(columns)), total_rows)
+    )
     all_rows_available = row_limit >= total_rows
     batches = parquet.iter_batches(
         batch_size=max(1, row_limit),

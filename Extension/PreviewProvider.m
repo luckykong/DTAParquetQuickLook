@@ -5,7 +5,9 @@
 @protocol DTAParquetRenderProtocol
 - (void)renderFileAtPath:(NSString *)path
                withReply:(void (^)(NSString * _Nullable text,
-                                   NSString * _Nullable errorMessage))reply;
+                                   NSString * _Nullable errorMessage,
+                                   double windowWidth,
+                                   double windowHeight))reply;
 @end
 
 @interface DTAParquetPreviewProvider : QLPreviewProvider <QLPreviewingController>
@@ -22,6 +24,7 @@ API_AVAILABLE(macos(12.0)) {
         @protocol(DTAParquetRenderProtocol)];
 
     __block BOOL completed = NO;
+    __block CGSize contentSize = CGSizeMake(1200, 760);
     void (^finish)(NSString *) = ^(NSString *html) {
         @synchronized (connection) {
             if (completed) return;
@@ -30,7 +33,7 @@ API_AVAILABLE(macos(12.0)) {
         NSData *htmlData = [html dataUsingEncoding:NSUTF8StringEncoding];
         QLPreviewReply *reply = [[QLPreviewReply alloc]
             initWithDataOfContentType:UTTypeHTML
-            contentSize:CGSizeMake(1200, 760)
+            contentSize:contentSize
             dataCreationBlock:^NSData * _Nullable(QLPreviewReply *reply,
                                                    NSError **blockError) {
                 return htmlData;
@@ -54,7 +57,9 @@ API_AVAILABLE(macos(12.0)) {
                                        error.localizedDescription]]);
         }];
     [service renderFileAtPath:request.fileURL.path
-                    withReply:^(NSString *text, NSString *errorMessage) {
+                    withReply:^(NSString *text, NSString *errorMessage,
+                                double windowWidth, double windowHeight) {
+        contentSize = CGSizeMake(windowWidth, windowHeight);
         if (text != nil) {
             finish(text);
         } else {
@@ -83,8 +88,7 @@ API_AVAILABLE(macos(12.0)) {
          "Canvas 94%%,transparent);backdrop-filter:blur(12px);font:600 13px "
          "-apple-system,BlinkMacSystemFont,sans-serif}pre{margin:0;width:max-content;"
          "min-width:100%%;font-size:12px;line-height:1.55;tab-size:4;white-space:pre}"
-         "</style></head><body><div class='title'>%@ · first 50 rows · all variables"
-         "</div><pre>%@</pre></body></html>",
+         "</style></head><body><div class='title'>%@</div><pre>%@</pre></body></html>",
         escapedTitle, escapedTitle, escapedText];
 }
 

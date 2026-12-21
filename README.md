@@ -21,6 +21,8 @@ Apache Parquet `.parquet` 文件并按空格，即可用对齐的表格快速查
   `First 50 / All N` 切换。
 - 更大的数据集只读取前 500 行，提供 `First 50 / First 500` 切换，
   不会读取完整数据文件。
+- 以上行数，以及数字精度、文本宽度、值标签显示方式、缺失值突出显示、统计
+  面板、外观、字号和窗口大小，都可在设置窗口中调整（见“配置”）。
 - 行数切换用纯 CSS（radio + `:checked`），元数据折叠用 `<details>`；
   统计面板使用轻量 JavaScript（数据在 Python 端转义后注入）。
 
@@ -113,7 +115,7 @@ qlmanage -r
 
 1. 填入第 1 步记录下的 Python 解释器路径（也可点“浏览…”选择，符号链接会
    原样保留）。
-2. 勾选或取消“显示元数据”，控制是否显示变量标签、值标签等。
+2. 按需调整其它选项；点“恢复默认”可填回默认值（不影响 Python 路径）。
 3. 点“保存”。路径无效时不会保存；路径有效时会检查该 Python 能否导入
    `pandas` 和 `pyarrow`，并显示结果。
 
@@ -136,7 +138,24 @@ qlmanage -r
 | 字段 | 类型 | 默认 | 说明 |
 |------|------|------|------|
 | `python_path` | 字符串 | 空 | Python 解释器的绝对路径 |
+| `timeout_seconds` | 整数 5–60 | `15` | 渲染超时（秒） |
+| `initial_rows` | 整数 10–1000 | `50` | 默认显示的行数 |
+| `extended_rows` | 整数 50–10000 | `500` | 大文件最多读取的行数；变量很多时会自动减少，但不低于 500 |
+| `max_full_rows` | 整数 0–50000 | `2000` | 可显示全部数据的行数上限 |
+| `max_full_cells` | 整数 1000–500000 | `100000` | 可显示全部数据的单元格数上限 |
+| `significant_digits` | 整数 3–17 | `10` | 数字的有效位数；整数部分始终完整显示 |
+| `max_text_width` | 整数 8–400 | `32` | 单元格文本宽度（英文字符数），超出部分悬停查看 |
+| `highlight_missing` | 布尔 | `false` | 突出显示缺失值和空值 |
 | `show_metadata` | 布尔 | `true` | 是否显示变量标签、值标签、数据标签与时间戳 |
+| `value_label_mode` | `code` / `label` / `both` | `code` | 有值标签的单元格显示数值、标签或两者 |
+| `show_stats` | 布尔 | `true` | 是否显示列统计面板 |
+| `stats_top_n` | 整数 1–50 | `5` | 统计面板列出的最常见取值个数 |
+| `theme` | `auto` / `light` / `dark` | `auto` | 跟随系统、浅色或深色 |
+| `font_size` | 数字 8–24 | `11.5` | 表格字号（像素） |
+| `window_width`、`window_height` | 整数 500–3000、300–2000 | `1200`、`760` | 预览窗口大小 |
+
+缺少或无效的字段使用默认值，超出范围的数字取最接近的允许值。调大行数和
+单元格上限会使预览变慢。
 
 ```json
 {
@@ -161,7 +180,8 @@ Python。
 
 - 变量标签（variable labels）显示在表头类型下方。
 - 值标签（value labels，例如 `1 = Male, 2 = Female`）放在可折叠的
-  “Value labels” 区块中，悬停单元格也可看到对应标签。
+  “Value labels” 区块中，悬停单元格也可看到对应标签；也可设置为直接在
+  单元格中显示标签。
 - 数据标签（data label）与时间戳显示在顶部摘要区。
 
 把 `show_metadata` 设为 `false` 可隐藏以上信息。
@@ -182,7 +202,8 @@ qlmanage -r
 - Quick Look 提供程序运行在沙盒中，通过内嵌的本地 XPC 服务调用固定的
   Python 脚本；文件路径作为进程参数传递，不经过 shell。
 - 所有表头和单元格内容在写入 HTML 前都会转义。
-- 渲染任务有 15 秒超时，并限制为完整的小型数据集或大型数据集的前 500 行。
+- 渲染任务有超时（默认 15 秒），并限制为完整的小型数据集或大型数据集的前
+  若干行（默认 500 行）。
 
 这不是经过第三方审计的安全产品。解析工作依赖 pandas 和 PyArrow；请及时更新
 依赖。恶意构造的文件或包含极多变量的文件仍可能导致依赖解析错误或较高的内存
@@ -216,6 +237,9 @@ structure in an aligned table.
   `First 50 / All N` switch.
 - For larger datasets, reads at most the first 500 rows and offers a
   `First 50 / First 500` switch instead of loading the complete file.
+- These row counts, as well as number precision, text width, value label
+  display, missing-value highlighting, the stats panel, theme, font size, and
+  window size, can be changed in the settings window (see Configuration).
 - The row-count switch is pure CSS (radio + `:checked`) and metadata folds use
   `<details>`; the stats panel uses lightweight JavaScript (data is escaped on
   the Python side before injection).
@@ -317,8 +341,8 @@ Open `/Applications/DTA Parquet Quick Look.app`. In the settings window:
 
 1. Enter the Python interpreter path from Step 1 (or use "Browse…", which keeps
    symlinks as they are).
-2. Check or uncheck "Show metadata" to control whether variable labels, value
-   labels, etc. are shown.
+2. Adjust the other options as needed. "恢复默认" (restore defaults) fills in
+   the default values and leaves the Python path alone.
 3. Click "Save". An invalid path is not saved; for a valid one, the app checks
    whether that Python can import `pandas` and `pyarrow` and shows the result.
 
@@ -345,7 +369,24 @@ recommended way to change it is the settings window (open the app).
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
 | `python_path` | string | empty | Absolute path to the Python interpreter |
+| `timeout_seconds` | integer 5–60 | `15` | Rendering time limit in seconds |
+| `initial_rows` | integer 10–1000 | `50` | Rows shown at first |
+| `extended_rows` | integer 50–10000 | `500` | Rows read from large files; reduced for files with many variables, but never below 500 |
+| `max_full_rows` | integer 0–50000 | `2000` | Row limit for showing the complete data |
+| `max_full_cells` | integer 1000–500000 | `100000` | Cell limit for showing the complete data |
+| `significant_digits` | integer 3–17 | `10` | Significant digits of numbers; the integer part is always complete |
+| `max_text_width` | integer 8–400 | `32` | Cell text width in Latin characters; hover to see the rest |
+| `highlight_missing` | boolean | `false` | Highlight missing and empty values |
 | `show_metadata` | boolean | `true` | Show variable labels, value labels, data label, and timestamp |
+| `value_label_mode` | `code` / `label` / `both` | `code` | Show the value, its label, or both in cells with value labels |
+| `show_stats` | boolean | `true` | Show the column stats panel |
+| `stats_top_n` | integer 1–50 | `5` | Number of most frequent values in the stats panel |
+| `theme` | `auto` / `light` / `dark` | `auto` | Follow the system, light, or dark |
+| `font_size` | number 8–24 | `11.5` | Table font size in pixels |
+| `window_width`, `window_height` | integer 500–3000, 300–2000 | `1200`, `760` | Preview window size |
+
+Missing or invalid fields use the default, and out-of-range numbers use the
+nearest allowed value. Raising the row and cell limits makes previews slower.
 
 ```json
 {
@@ -371,7 +412,8 @@ The metadata shown by default includes:
 
 - Variable labels, displayed under the type in each header cell.
 - Value labels (e.g. `1 = Male, 2 = Female`), in a collapsible "Value labels"
-  section; hovering a cell also shows its label.
+  section; hovering a cell also shows its label, and cells can be set to show
+  the label itself.
 - The data label and timestamp, shown in the summary area.
 
 Set `show_metadata` to `false` to hide all of the above.
@@ -394,8 +436,8 @@ qlmanage -r
   a fixed Python script, and passes the file path as a process argument without
   using a shell.
 - Headers and cell values are HTML-escaped before rendering.
-- Rendering has a 15-second timeout and is bounded to a complete small dataset
-  or the first 500 rows of a larger dataset.
+- Rendering has a time limit (15 seconds by default) and is bounded to a
+  complete small dataset or the first rows of a larger one (500 by default).
 
 This project has not received an independent security audit. Parsing relies on
 pandas and PyArrow; keep them updated. A maliciously crafted file or a dataset
