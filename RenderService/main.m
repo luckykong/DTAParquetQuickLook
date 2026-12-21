@@ -32,20 +32,17 @@ static NSString * const HostAppBundleId = @"io.github.dtaparquetquicklook";
     return (NSDictionary *)object;
 }
 
-- (NSString * _Nullable)pythonExecutable {
-    NSFileManager *fileManager = [NSFileManager defaultManager];
-    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
-
+// The interpreter the user explicitly chose, or nil when nothing is configured.
+- (NSString * _Nullable)configuredPython {
     // 1. Environment variable override (debugging).
-    NSString *configured = [[[NSProcessInfo processInfo] environment]
+    NSString *override = [[[NSProcessInfo processInfo] environment]
         objectForKey:@"DTA_PARQUET_PYTHON"];
-    if (configured.length > 0) [candidates addObject:configured];
+    if (override.length > 0) return override;
 
     // 2. config.json's "python_path" (set by the settings window).
-    NSDictionary *config = [self configDictionary];
-    NSString *configPython = config[@"python_path"];
+    NSString *configPython = [self configDictionary][@"python_path"];
     if ([configPython isKindOfClass:[NSString class]] && configPython.length > 0) {
-        [candidates addObject:configPython];
+        return configPython;
     }
 
     // 3. Legacy python-path file (kept for backwards compatibility).
@@ -56,11 +53,38 @@ static NSString * const HostAppBundleId = @"io.github.dtaparquetquicklook";
                                                           error:nil];
     legacyValue = [legacyValue stringByTrimmingCharactersInSet:
         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (legacyValue.length > 0) [candidates addObject:legacyValue];
+    return legacyValue.length > 0 ? legacyValue : nil;
+}
 
-    // 4. Common locations (none of which is a personal/developer path).
+- (BOOL)isExecutableFile:(NSString *)path {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    BOOL isDirectory = NO;
+    return [fileManager fileExistsAtPath:path isDirectory:&isDirectory]
+        && !isDirectory
+        && [fileManager isExecutableFileAtPath:path];
+}
+
+// Resolve the interpreter to run. A configured path is used as is or reported
+// as an error: silently falling back to another Python would hide a mistyped
+// path behind an unrelated "No module named 'pandas'". Symlinks are kept,
+// because a virtual environment is only recognized through its own bin/python.
+- (NSString * _Nullable)pythonExecutableWithError:(NSString * _Nullable * _Nonnull)errorMessage {
+    NSString *configured = [[self configuredPython] stringByExpandingTildeInPath];
+    if (configured != nil) {
+        if ([self isExecutableFile:configured]) return configured;
+        *errorMessage = [NSString stringWithFormat:
+            @"The configured Python interpreter does not exist or is not executable:\n"
+             "%@\n\n"
+             "Open DTA Parquet Quick Look and enter the path of a Python that has\n"
+             "pandas and pyarrow installed, for example /path/to/env/bin/python.",
+            configured];
+        return nil;
+    }
+
+    // Nothing configured: probe common locations (none of which is a
+    // personal/developer path).
     NSString *home = NSHomeDirectory();
-    [candidates addObjectsFromArray:@[
+    NSArray<NSString *> *candidates = @[
         [home stringByAppendingPathComponent:
             @".conda/envs/dta-parquet-quicklook/bin/python"],
         [home stringByAppendingPathComponent:
@@ -70,12 +94,12 @@ static NSString * const HostAppBundleId = @"io.github.dtaparquetquicklook";
         @"/opt/homebrew/bin/python3",
         @"/usr/local/bin/python3",
         @"/usr/bin/python3"
-    ]];
+    ];
 
     for (NSString *candidate in candidates) {
-        NSString *expanded = [candidate stringByExpandingTildeInPath];
-        if ([fileManager isExecutableFileAtPath:expanded]) return expanded;
+        if ([self isExecutableFile:candidate]) return candidate;
     }
+    *errorMessage = @"No usable Python interpreter was found. See README.md for setup instructions.";
     return nil;
 }
 
@@ -102,9 +126,10 @@ static NSString * const HostAppBundleId = @"io.github.dtaparquetquicklook";
         return;
     }
 
-    NSString *pythonPath = [self pythonExecutable];
+    NSString *pythonError = nil;
+    NSString *pythonPath = [self pythonExecutableWithError:&pythonError];
     if (pythonPath == nil) {
-        reply(nil, @"No usable Python interpreter was found. See README.md for setup instructions.");
+        reply(nil, pythonError);
         return;
     }
 

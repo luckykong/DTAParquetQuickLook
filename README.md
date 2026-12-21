@@ -84,8 +84,12 @@ which python   # 记下这个路径，稍后在设置界面中填入
 ```
 
 不使用 conda 时，也可以用其它 Python（例如 Homebrew 的 python3）安装
-`pandas` 和 `pyarrow`。程序虽然会自动检查常见的 Homebrew、Conda 和系统
-Python 路径，但这些解释器通常没有安装依赖，请不要依赖自动检测。
+`pandas` 和 `pyarrow`。未填写路径时，程序会自动检查常见的 Homebrew、Conda
+和系统 Python 路径，但这些解释器通常没有安装依赖，请不要依赖自动检测。
+
+使用 uv 或 venv 时，请填写环境目录内的 `bin/python`，例如
+`/path/to/env/bin/python`。它通常是一个符号链接；不要填写它指向的真实路径，
+因为那是公共解释器，不包含该环境里安装的包。
 
 #### 第 2 步：安装应用并注册扩展
 
@@ -107,9 +111,11 @@ qlmanage -r
 
 双击打开 `/Applications/DTA Parquet Quick Look.app`，在设置窗口中：
 
-1. 填入第 1 步记录下的 Python 解释器路径（也可点“浏览…”选择）。
+1. 填入第 1 步记录下的 Python 解释器路径（也可点“浏览…”选择，符号链接会
+   原样保留）。
 2. 勾选或取消“显示元数据”，控制是否显示变量标签、值标签等。
-3. 点“保存”。
+3. 点“保存”。路径无效时不会保存；路径有效时会检查该 Python 能否导入
+   `pandas` 和 `pyarrow`，并显示结果。
 
 配置保存在 `~/Library/Application Support/DTA Parquet Quick Look/config.json`。
 
@@ -145,6 +151,9 @@ qlmanage -r
 环境变量 `DTA_PARQUET_PYTHON` 可临时覆盖 `python_path`，优先级最高。旧版的
 `python-path` 文件仍被识别（向后兼容），但新配置请使用 `config.json` 的
 `python_path`。
+
+如果配置的解释器不存在或不可执行，预览会直接显示该路径和错误，不会改用其它
+Python。
 
 ### 元数据
 
@@ -275,9 +284,15 @@ which python   # remember this path; enter it in the settings window later
 ```
 
 Without conda, any other Python (for example Homebrew's python3) also works
-as long as `pandas` and `pyarrow` are installed in it. The app does probe
-common Homebrew, Conda, and system Python locations, but those interpreters
-usually lack the required modules — do not rely on auto-detection.
+as long as `pandas` and `pyarrow` are installed in it. When no path is
+configured, the app probes common Homebrew, Conda, and system Python locations,
+but those interpreters usually lack the required modules — do not rely on
+auto-detection.
+
+With uv or venv, enter the `bin/python` inside the environment directory, for
+example `/path/to/env/bin/python`. It is usually a symlink; do not enter the
+path it points to, because that is the shared interpreter, which does not have
+the packages installed in the environment.
 
 #### Step 2: install the app and register the extension
 
@@ -300,10 +315,12 @@ other commands stay the same.
 
 Open `/Applications/DTA Parquet Quick Look.app`. In the settings window:
 
-1. Enter the Python interpreter path from Step 1 (or use "Browse…").
+1. Enter the Python interpreter path from Step 1 (or use "Browse…", which keeps
+   symlinks as they are).
 2. Check or uncheck "Show metadata" to control whether variable labels, value
    labels, etc. are shown.
-3. Click "Save".
+3. Click "Save". An invalid path is not saved; for a valid one, the app checks
+   whether that Python can import `pandas` and `pyarrow` and shows the result.
 
 Configuration is stored at
 `~/Library/Application Support/DTA Parquet Quick Look/config.json`.
@@ -344,6 +361,9 @@ The `DTA_PARQUET_PYTHON` environment variable temporarily overrides
 `python_path` and takes the highest precedence. The legacy `python-path` file
 is still recognized for backwards compatibility, but new configuration should
 use `python_path` in `config.json`.
+
+If the configured interpreter does not exist or is not executable, the preview
+shows that path and an error instead of falling back to another Python.
 
 ### Metadata
 
